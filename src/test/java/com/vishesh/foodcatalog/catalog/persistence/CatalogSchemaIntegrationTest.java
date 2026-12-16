@@ -11,10 +11,12 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.sql.Timestamp;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
@@ -33,6 +35,8 @@ import org.mockito.ArgumentCaptor;
 
 import com.vishesh.foodcatalog.TestcontainersConfiguration;
 import com.vishesh.foodcatalog.catalog.application.MenuItemService;
+import com.vishesh.foodcatalog.catalog.application.OutletOverrideChange;
+import com.vishesh.foodcatalog.catalog.application.OutletOverrideService;
 import com.vishesh.foodcatalog.catalog.api.MenuItemUpdateRequest;
 import com.vishesh.foodcatalog.catalog.domain.ChainStatus;
 import com.vishesh.foodcatalog.catalog.domain.MenuItemStatus;
@@ -66,6 +70,9 @@ class CatalogSchemaIntegrationTest {
 
 	@Autowired
 	private MenuItemService menuItemService;
+
+	@Autowired
+	private OutletOverrideService outletOverrideService;
 
 	@Autowired
 	private MenuItemPersistenceAdapter menuItemPersistenceAdapter;
@@ -389,6 +396,7 @@ class CatalogSchemaIntegrationTest {
 		Long menuItemId = jdbcTemplate.queryForObject("select id from menu_item where business_code = ?", Long.class,
 				businessCode);
 
+		List<Long> outletIds = new ArrayList<>();
 		for (int index = 1; index <= 3; index++) {
 			Long outletId = jdbcTemplate.queryForObject(
 					"insert into outlet (display_name, currency, outlet_code, restaurant_chain_id, status) "
@@ -397,12 +405,92 @@ class CatalogSchemaIntegrationTest {
 					insertedRestaurantChainId, ChainStatus.DRAFT.name());
 			jdbcTemplate.update("insert into menu_group_outlet (menu_group_id, outlet_id) values (?, ?)", menuGroupId,
 					outletId);
+			outletIds.add(outletId);
 		}
+		// The second outlet has chosen to keep its own Burger price. A later
+		// shared-price update must not replace this sparse local decision.
+		jdbcTemplate.update(
+				"insert into outlet_override (outlet_id, base_menu_item_id, override_price) values (?, ?, ?)",
+				outletIds.get(1), menuItemId, BigDecimal.valueOf(11));
 
 		menuItemService.updateMenuItem(menuItemId, insertedRestaurantChainId,
 				new MenuItemUpdateRequest(1L, BigDecimal.valueOf(12), null, null));
 
-		verify(outboxEventRepository, times(3)).save(any(OutboxEvent.class));
+		ArgumentCaptor<OutboxEvent> events = ArgumentCaptor.forClass(OutboxEvent.class);
+		verify(outboxEventRepository, times(3)).save(events.capture());
+
+		String overriddenOutletPayload = events.getAllValues().stream().map(OutboxEvent::getPayload)
+				.filter(payload -> payload.contains("\"outletId\":" + outletIds.get(1))).findFirst().orElseThrow();
+		assertTrue(overriddenOutletPayload.contains("\"price\":11"));
+	}
+
+	@Test
+	void outletOverride_persistsResolvedValueAndOutboxEventTogether() {
+		OverrideFixture fixture = createActiveSharedItemWithOutlet();
+
+		OutletOverrideChange change = outletOverrideService.replace(fixture.outletId(), fixture.menuItemId(), 1L,
+				new BigDecimal("11.00"), null, null);
+
+		assertEquals(new BigDecimal("11.00"), change.outletOverride().price());
+		assertEquals(2L, change.menuItemVersion());
+		assertEquals(new BigDecimal("11.00"),
+				jdbcTemplate.queryForObject(
+						"select override_price from outlet_override where outlet_id = ? and base_menu_item_id = ?",
+						BigDecimal.class, fixture.outletId(), fixture.menuItemId()));
+		assertEquals(2L, jdbcTemplate.queryForObject("select version from menu_item where id = ?", Long.class,
+				fixture.menuItemId()));
+
+		ArgumentCaptor<OutboxEvent> eventCaptor = ArgumentCaptor.forClass(OutboxEvent.class);
+		verify(outboxEventRepository).save(eventCaptor.capture());
+		assertEquals(OutboxEventStatus.PENDING, eventCaptor.getValue().getStatus());
+		assertTrue(eventCaptor.getValue().getPayload().contains("\"outletId\":" + fixture.outletId()));
+		assertTrue(eventCaptor.getValue().getPayload().contains("\"price\":11"));
+	}
+
+	@Test
+	void outletOverride_rollsBackWhenOutboxPersistenceFails() {
+		OverrideFixture fixture = createActiveSharedItemWithOutlet();
+		when(outboxEventRepository.save(any(OutboxEvent.class)))
+				.thenThrow(new IllegalStateException("Simulated outbox persistence failure"));
+
+		assertThrows(IllegalStateException.class, () -> outletOverrideService.replace(fixture.outletId(),
+				fixture.menuItemId(), 1L, new BigDecimal("11.00"), null, null));
+
+		Integer overrideRows = jdbcTemplate.queryForObject(
+				"select count(*) from outlet_override where outlet_id = ? and base_menu_item_id = ?", Integer.class,
+				fixture.outletId(), fixture.menuItemId());
+		assertEquals(0, overrideRows);
+		assertEquals(1L, jdbcTemplate.queryForObject("select version from menu_item where id = ?", Long.class,
+				fixture.menuItemId()));
+	}
+
+	private OverrideFixture createActiveSharedItemWithOutlet() {
+		insertedBusinessCode = "OVERRIDE-CHAIN-" + UUID.randomUUID();
+		jdbcTemplate.update("insert into restaurant_chain (display_name, business_code) values (?, ?)",
+				"Override Test Chain", insertedBusinessCode);
+		insertedRestaurantChainId = jdbcTemplate.queryForObject(
+				"select id from restaurant_chain where business_code = ?", Long.class, insertedBusinessCode);
+
+		Long menuGroupId = jdbcTemplate.queryForObject(
+				"insert into menu_group (display_name, restaurant_chain_id, status) values (?, ?, ?) returning id",
+				Long.class, "Burgers", insertedRestaurantChainId, ChainStatus.ACTIVE.name());
+		Long outletId = jdbcTemplate.queryForObject(
+				"insert into outlet (display_name, currency, outlet_code, restaurant_chain_id, status) "
+						+ "values (?, ?, ?, ?, ?) returning id",
+				Long.class, "Airport", "EUR", "OVERRIDE-AIRPORT-" + UUID.randomUUID(), insertedRestaurantChainId,
+				ChainStatus.ACTIVE.name());
+		jdbcTemplate.update("insert into menu_group_outlet (menu_group_id, outlet_id) values (?, ?)", menuGroupId,
+				outletId);
+		Long menuItemId = jdbcTemplate.queryForObject(
+				"insert into menu_item (item_name, item_price, created_at, menu_group_id, outlet_id, business_code, "
+						+ "status, visibility, availability, version, restaurant_chain_id, updated_at) "
+						+ "values (?, ?, current_timestamp, ?, null, ?, ?, true, true, ?, ?, current_timestamp) returning id",
+				Long.class, "Classic Burger", new BigDecimal("10.00"), menuGroupId,
+				"OVERRIDE-BURGER-" + UUID.randomUUID(), MenuItemStatus.ACTIVE.name(), 1L, insertedRestaurantChainId);
+		return new OverrideFixture(outletId, menuItemId);
+	}
+
+	private record OverrideFixture(Long outletId, Long menuItemId) {
 	}
 
 	@Test

@@ -1,126 +1,301 @@
-# Catalog Command Service
+# One Shared Catalog. Many Outlet Decisions. No Silent Overwrites.
 
-This is the write side of the menu platform. It owns restaurant chains, shared menus, outlets, menu items, schedules, modifiers, and bundles. When an administrator changes a menu, this service validates the request, saves the new Catalog state in PostgreSQL, and records a durable event for the Effective Menu Service to consume later.
+> An independent Catalog Command Service inspired by Delivery Hero's published
+> restaurant-chain catalog challenge. It is a bounded engineering MVP, not a
+> representation of Delivery Hero's production system.
 
-I built it to explore a difficult part of restaurant-chain catalog design: one burger can be shared by many outlets, while each outlet may still need its own price, availability, visibility, schedule, or seasonal rule. This is a deliberately bounded implementation of that problem, not a claim to reproduce Delivery Hero's global catalog platform.
+A restaurant chain does not really have one menu. It has one starting point
+and many legitimate exceptions.
 
-## The idea in one example
+| Product | Brand catalog | Downtown | Airport |
+| --- | ---: | ---: | ---: |
+| Classic Burger | EUR 10 | EUR 10 | EUR 11 local price |
+| Coke | EUR 3 | Available | Unavailable locally |
 
-Imagine a chain with 200 outlets selling the same Classic Burger.
+When headquarters changes the Burger to EUR 12, Downtown should inherit EUR
+12. Airport should keep EUR 11. Neither outlet should accidentally change the
+other. At the same time, an administrator may be editing an old version of the
+item, or Kafka may be unavailable just after the catalog update is accepted.
 
-- The chain changes the base price from `10` to `12`.
-- One outlet keeps a local lunch price of `9`.
-- Another outlet sells the burger only on weekdays from 11:00 to 14:00.
-- A third outlet adds the burger to a fixed-price meal bundle.
+This service owns the authoritative catalog state and makes those changes safe
+to accept. It does **not** build customer responses and it does **not** read
+the Effective Menu Service database. Its downstream partner,
+[Effective Menu Service](https://github.com/visheshupadhyay/effective-menu-service),
+owns the customer-facing projection.
 
-The Catalog Service keeps the source data and rules. It does **not** build customer responses by joining another service's database. Instead, it publishes versioned changes, and the Effective Menu Service owns the customer-facing projection.
+## Quick Overview
 
-```text
-Admin request
-  -> Catalog PostgreSQL                 source of truth
-  -> transactional outbox               durable delivery intent
-  -> Kafka
-  -> Effective Menu Service             customer-read projection
-```
+- **Owns:** restaurant chains, menu groups, outlets, shared and local items,
+  sparse outlet overrides, schedules, seasonal availability, modifiers, and
+  bundle composition.
+- **Protects:** ownership, lifecycle, version, graph, and transaction
+  invariants before a catalog mutation is committed.
+- **Publishes:** a durable, versioned outbox record in the same PostgreSQL
+  transaction as the catalog mutation.
+- **Does not promise:** synchronous customer-menu updates or exactly-once
+  Kafka delivery. Propagation is asynchronous and consumers must tolerate
+  duplicates.
 
-## What I chose to make reliable
+Built with Java 21, Spring Boot, PostgreSQL/Flyway, Kafka, and Testcontainers.
 
-### A database change is not committed without its delivery intent
+## The Catalog write path
 
-The awkward failure case is simple: PostgreSQL accepts a price change, then the process dies before it tells Kafka. The write side and customer menu can now disagree forever.
+The important boundary is the PostgreSQL transaction. Kafka publication starts
+only after Catalog state and delivery intent are durable.
 
-Transactional command methods solve this by saving the business change and calling [`CatalogEventOutboxWriter`](src/main/java/com/vishesh/foodcatalog/catalog/event/application/CatalogEventOutboxWriter.java) before the transaction commits. The writer serializes the event into an outbox row. If that write fails, the command rolls back too.
+~~~mermaid
+flowchart LR
+    Admin[Administrator] --> Api[Catalog REST API]
+    Api --> Rules[Validation and domain rules]
+    Rules --> Command[Command service]
 
-This does not claim exactly-once delivery. It deliberately chooses a safer at-least-once design: Kafka may see a duplicate if it accepted an event just before the service failed to mark the outbox row as published. The read side is built to reject duplicates.
+    subgraph Postgres[Catalog PostgreSQL: one transaction]
+        Command --> State[(Catalog state)]
+        Command --> Outbox[(Outbox event: PENDING)]
+    end
 
-Useful places to inspect:
+    Outbox --> Worker[Scheduled outbox worker]
+    Worker --> Kafka[Kafka]
+    Kafka --> Downstream[Effective Menu Service]
+~~~
 
-- [`CatalogEventOutboxWriter`](src/main/java/com/vishesh/foodcatalog/catalog/event/application/CatalogEventOutboxWriter.java)
-- [`MenuItemService`](src/main/java/com/vishesh/foodcatalog/catalog/application/MenuItemService.java)
-- [`OutletActivationRollbackIntegrationTest`](src/test/java/com/vishesh/foodcatalog/catalog/application/OutletActivationRollbackIntegrationTest.java)
+The outbox worker is intentionally outside the original transaction. A
+successful Catalog request means **the change and the intent to publish it are
+stored**, not that every customer snapshot has already caught up.
 
-### Kafka being down should delay a change, not lose it
+## The engineering decisions behind the service
 
-[`OutboxDeliveryWorker`](src/main/java/com/vishesh/foodcatalog/catalog/event/delivery/OutboxDeliveryWorker.java) claims pending outbox work. [`OutboxDeliveryService`](src/main/java/com/vishesh/foodcatalog/catalog/event/delivery/OutboxDeliveryService.java) waits for Kafka producer acknowledgement before calling an event published.
+### 1. Share the menu, not hundreds of copied rows
 
-If publishing fails, the event remains durable. The default setup allows up to five failed delivery attempts, uses an increasing delay between retries, and moves the event to Catalog's `DLQ` status after the limit. A stuck `PROCESSING` claim is recoverable. [`OutboxEventReplayService`](src/main/java/com/vishesh/foodcatalog/catalog/event/application/OutboxEventReplayService.java) lets an operator create a new pending attempt while keeping the original event as history.
+**The problem.** Copying a chain menu into every outlet makes a later base
+change a mass-update problem. It also makes it easy for an outlet-specific
+price to leak into another outlet.
 
-This is intentionally operationally explicit: a dead-lettered business event is visible for investigation, not silently retried forever or "fixed" by guesswork.
+**The decision.** A shared item belongs to a MenuGroup; an outlet-local item
+belongs directly to an Outlet. An OutletOverride stores only the fields an
+outlet changes: price, availability, or visibility. A missing field means
+"inherit the current base value."
 
-### Two administrators should not overwrite each other by accident
+When a shared item changes, MenuItemService finds its assigned outlets and
+builds an event with the value resolved for each outlet. A local override is
+therefore preserved while the fields it did not override continue to inherit.
+The resolver also prevents an outlet from making a base-hidden item visible.
 
-Changing resources use an `expectedVersion`. If an admin edits an old representation of an item or outlet, the service rejects it rather than quietly overwriting a newer change. The successful change advances the aggregate version, and that version travels with the event.
+**Why this approach.** It keeps one authoritative base item while allowing
+local exceptions. The cost is explicit resolution and careful validation rather
+than a trivial copied-menu query.
 
-For outlet activation, this matters twice: the request must be based on the current outlet version, and an already-active outlet returns successfully without producing a second initialization event. That makes a client retry safe.
+**Proof.** [DefaultEffectiveMenuResolver](src/main/java/com/vishesh/foodcatalog/catalog/effective/application/DefaultEffectiveMenuResolver.java),
+[OutletOverrideService](src/main/java/com/vishesh/foodcatalog/catalog/application/OutletOverrideService.java),
+[MenuItemService](src/main/java/com/vishesh/foodcatalog/catalog/application/MenuItemService.java),
+[DefaultEffectiveMenuResolverTest](src/test/java/com/vishesh/foodcatalog/catalog/effective/application/DefaultEffectiveMenuResolverTest.java),
+[OutletOverrideServiceTest](src/test/java/com/vishesh/foodcatalog/catalog/application/OutletOverrideServiceTest.java),
+and [CatalogSchemaIntegrationTest](src/test/java/com/vishesh/foodcatalog/catalog/persistence/CatalogSchemaIntegrationTest.java).
 
-See [`OutletService`](src/main/java/com/vishesh/foodcatalog/catalog/application/OutletService.java), [`OutletServiceTest`](src/test/java/com/vishesh/foodcatalog/catalog/application/OutletServiceTest.java), and [`OutletActivationApiIntegrationTest`](src/test/java/com/vishesh/foodcatalog/catalog/api/OutletActivationApiIntegrationTest.java).
+### 2. Detect conflicting edits instead of guessing how to merge them
 
-### Shared menus stay shared; local decisions stay local
+**The problem.** Two administrators can both open Burger version 7. One changes
+its price; the other later submits an availability change based on the old
+screen. Silently accepting both can overwrite a newer decision.
 
-[`DefaultEffectiveMenuResolver`](src/main/java/com/vishesh/foodcatalog/catalog/effective/application/DefaultEffectiveMenuResolver.java) starts with the chain value and applies only the fields an outlet actually overrides. A local price does not copy or mutate the shared item. A base item hidden by the chain remains hidden even if an outlet tries to make it visible.
+**The decision.** Mutating requests carry an expectedVersion. Application
+services reject a stale version before writing. MenuItemEntity and OutletEntity
+also use JPA @Version, so persistence can detect a concurrent database update
+beyond the request-level comparison.
 
-This creates more resolution logic than copying every shared item into every outlet, but it preserves one authoritative base menu and stops one outlet from leaking its changes to another.
+**What happens.** The first accepted update advances the aggregate version. A
+later request based on the old version is rejected; the client must reload and
+make an intentional retry. There is no automatic field merge.
 
-### A new outlet gets a complete starting menu
+**Why this approach.** Optimistic concurrency avoids holding database locks
+while a person edits a menu. It shifts conflict resolution to the caller,
+which is appropriate when the service cannot safely infer business intent.
 
-An ordinary price-only event cannot create a customer menu for a brand-new outlet. The outlet has no snapshot yet.
+**Proof.** [MenuItemService](src/main/java/com/vishesh/foodcatalog/catalog/application/MenuItemService.java),
+[MenuItemEntity](src/main/java/com/vishesh/foodcatalog/catalog/persistence/entity/MenuItemEntity.java),
+[MenuItemServiceTest](src/test/java/com/vishesh/foodcatalog/catalog/application/MenuItemServiceTest.java),
+and [OutletActivationApiIntegrationTest](src/test/java/com/vishesh/foodcatalog/catalog/api/OutletActivationApiIntegrationTest.java).
 
-Outlets therefore begin as `DRAFT`. [`OutletService.activateOutlet`](src/main/java/com/vishesh/foodcatalog/catalog/application/OutletService.java) verifies the outlet and assigned menu group, asks [`OutletMenuInitializationAssembler`](src/main/java/com/vishesh/foodcatalog/catalog/application/OutletMenuInitializationAssembler.java) to construct a complete resolved menu, marks the outlet `ACTIVE`, and saves one `OUTLET_MENU_INITIALIZED` outbox event in the same transaction.
+### 3. Persist the change and its publication intent together
 
-That event carries the data needed to start the read model: resolved shared and local values, schedules, seasonal availability, modifiers, and bundle data. A failed outbox save leaves the outlet draft.
+**The problem.** Calling Kafka after a database update leaves a failure window:
+PostgreSQL can commit a new price and the process can fail before Kafka hears
+about it. The Catalog and customer-facing menu would then diverge with no
+durable evidence of what was missed.
 
-## Menu behaviour supported here
+**The decision.** Transactional command services save Catalog state and a JSON
+outbox event through [CatalogEventOutboxWriter](src/main/java/com/vishesh/foodcatalog/catalog/event/application/CatalogEventOutboxWriter.java)
+in the same transaction. If event serialization or outbox persistence fails,
+the command fails and the transaction rolls back.
 
-| Concern | Behaviour |
-|---|---|
-| Shared menu | Base items belong to a menu group and are resolved per outlet. |
-| Outlet override | Price, availability, and visibility can be overridden sparsely. |
-| Weekly schedules | Base windows are inherited unless an outlet overrides a particular weekday. |
-| Seasonal availability | An outlet or base item can have a date range. |
-| Modifiers | A product can have atomic options with their own price deltas. |
-| Bundles | A fixed-price bundle contains ordered, quantified children; graph rules are validated. |
-| Archived items | They are excluded from first-menu initialization and emitted state is handled by the read side. |
+After commit, [OutboxDeliveryWorker](src/main/java/com/vishesh/foodcatalog/catalog/event/delivery/OutboxDeliveryWorker.java)
+claims due PENDING work. [KafkaOutboxEventPublisher](src/main/java/com/vishesh/foodcatalog/catalog/event/delivery/KafkaOutboxEventPublisher.java)
+waits for the broker acknowledgement before the event is marked PUBLISHED. A
+temporary failure returns it to PENDING with an increasing retry delay. At the
+configured retry limit it moves to DLQ. Stale PROCESSING claims are recovered
+after their timeout.
 
-The services that own these rules are covered by focused tests such as [`MenuItemScheduleServiceTest`](src/test/java/com/vishesh/foodcatalog/catalog/application/MenuItemScheduleServiceTest.java), [`MenuItemSeasonalAvailabilityServiceTest`](src/test/java/com/vishesh/foodcatalog/catalog/application/MenuItemSeasonalAvailabilityServiceTest.java), [`ModifierConfigurationServiceTest`](src/test/java/com/vishesh/foodcatalog/catalog/application/ModifierConfigurationServiceTest.java), and [`BundleCompositionServiceTest`](src/test/java/com/vishesh/foodcatalog/catalog/application/BundleCompositionServiceTest.java).
+**What happens when recovery needs help.**
+[OutboxEventReplayService](src/main/java/com/vishesh/foodcatalog/catalog/event/application/OutboxEventReplayService.java)
+creates a fresh PENDING event with a new event ID and retains the original event
+ID as history. It does not rewrite the failed record.
 
-## A small reconciliation tool, not a magic consistency oracle
+**Trade-off.** This gives durable delivery intent and at-least-once
+publication, not end-to-end exactly-once delivery. A crash after Kafka accepts
+a payload but before Catalog records PUBLISHED can produce a later duplicate.
+The downstream service is responsible for idempotent consumption.
 
-The reconciliation endpoint is useful when investigating drift:
+**Proof.** [OutboxDeliveryServiceTest](src/test/java/com/vishesh/foodcatalog/catalog/event/delivery/OutboxDeliveryServiceTest.java)
+covers publish success, retry backoff, recovery, and final DLQ transition.
+[CatalogSchemaIntegrationTest](src/test/java/com/vishesh/foodcatalog/catalog/persistence/CatalogSchemaIntegrationTest.java)
+covers rollback when outbox persistence fails. [OutboxEventReplayServiceTest](src/test/java/com/vishesh/foodcatalog/catalog/event/application/OutboxEventReplayServiceTest.java)
+covers replay lineage and reset delivery state.
 
-```text
-GET /api/v1/reconciliation/menu-items/{menuItemId}/outlets/{outletId}
-```
+### 4. Activate an outlet with a complete first menu, not a partial guess
 
-It compares a Catalog item's stored fields with Effective Menu's internal item response and reports `MATCH`, `MISSING_SNAPSHOT`, `STALE_SNAPSHOT`, or `FIELD_MISMATCH`.
+**The problem.** A sparse price-change event cannot safely create the first
+customer menu for a new outlet. The read side needs a complete, resolved
+starting point.
 
-It is intentionally narrow. It is not yet a full oracle for resolved outlet overrides, schedules, seasons, modifiers, or bundle correctness, and it does not repair anything automatically. See [`ReconciliationService`](src/main/java/com/vishesh/foodcatalog/catalog/reconciliation/ReconciliationService.java) and [`ReconciliationServiceTest`](src/test/java/com/vishesh/foodcatalog/catalog/ReconciliationServiceTest.java).
+**The decision.** Outlets begin as DRAFT. On activation, OutletService:
 
-## Run it locally
+1. verifies the outlet version and its active menu-group assignment;
+2. asks [OutletMenuInitializationAssembler](src/main/java/com/vishesh/foodcatalog/catalog/application/OutletMenuInitializationAssembler.java)
+   to assemble the complete resolved menu;
+3. changes the outlet to ACTIVE; and
+4. writes one OUTLET_MENU_INITIALIZED outbox event in the same transaction.
 
-Requirements: Java 21, Maven, and Docker Desktop.
+The initialization body includes resolved item values as well as the configured
+schedules, seasonal availability, modifiers, and bundle structure required by
+the downstream read model. A repeat activation of an already active outlet is
+safe: it returns the outlet without creating another initialization event.
 
-```powershell
+**Trade-off.** The first event is larger than an incremental update. In return,
+the read side starts with a coherent snapshot instead of inferring an unknown
+history from later changes.
+
+**Proof.** [OutletService](src/main/java/com/vishesh/foodcatalog/catalog/application/OutletService.java),
+[OutletServiceTest](src/test/java/com/vishesh/foodcatalog/catalog/application/OutletServiceTest.java),
+[OutletActivationApiIntegrationTest](src/test/java/com/vishesh/foodcatalog/catalog/api/OutletActivationApiIntegrationTest.java),
+and [OutletActivationRollbackIntegrationTest](src/test/java/com/vishesh/foodcatalog/catalog/application/OutletActivationRollbackIntegrationTest.java).
+
+### 5. Put guardrails around complex menu composition
+
+**The problem.** Bundles make a menu a graph rather than a flat list. Without
+constraints, an administrator could create a cycle, an unbounded tree, or a
+shared meal that points to an outlet-private child.
+
+**The decision.** BundleCompositionService replaces a bundle's complete
+direct-child list atomically. Before persistence it verifies that the request
+has at least one and at most **25 direct children**, has no duplicate child or
+display-order entries, and respects shared/outlet ownership. A shared bundle
+cannot contain an outlet-local child; an outlet-local bundle can contain shared
+children or children from the same outlet.
+
+[BundleGraphValidator](src/main/java/com/vishesh/foodcatalog/catalog/application/BundleGraphValidator.java)
+rejects cycles, more than **3 bundle-child hops**, and more than **250 resolved
+components**. When a nested bundle changes, affected ancestor bundle snapshots
+also receive newer events, so their downstream representation can be refreshed.
+
+**Why these limits.** They make graph traversal and validation predictable.
+The trade-off is deliberate: this MVP does not offer unlimited nesting or
+arbitrarily large combinations.
+
+**Proof.** [BundleCompositionServiceTest](src/test/java/com/vishesh/foodcatalog/catalog/application/BundleCompositionServiceTest.java),
+[BundleGraphValidatorTest](src/test/java/com/vishesh/foodcatalog/catalog/application/BundleGraphValidatorTest.java),
+[BundleSnapshotAssemblerTest](src/test/java/com/vishesh/foodcatalog/catalog/application/BundleSnapshotAssemblerTest.java),
+and [BundleCompositionOutboxIntegrationTest](src/test/java/com/vishesh/foodcatalog/catalog/application/BundleCompositionOutboxIntegrationTest.java).
+
+### 6. Diagnose drift without pretending it can repair itself
+
+**The problem.** A distributed read model can be missing, behind, or visibly
+different from its Catalog source. Operators need a focused way to describe
+that gap.
+
+**The decision.** The reconciliation endpoint compares a Catalog item state to
+the corresponding Effective Menu state and returns MATCH, MISSING_SNAPSHOT,
+STALE_SNAPSHOT, or FIELD_MISMATCH. It compares the item/outlet identity,
+version, price, availability, and visibility.
+
+**Limitation.** This is deliberately a diagnostic, not a repair process or a
+complete oracle for resolved overrides, schedules, seasons, modifiers, and
+bundle correctness.
+
+**Proof.** [ReconciliationService](src/main/java/com/vishesh/foodcatalog/catalog/reconciliation/ReconciliationService.java),
+[ReconciliationEndpointMvcTest](src/test/java/com/vishesh/foodcatalog/catalog/reconciliation/ReconciliationEndpointMvcTest.java),
+and [ReconciliationServiceTest](src/test/java/com/vishesh/foodcatalog/catalog/ReconciliationServiceTest.java).
+
+## More than item fields: the catalog model
+
+The command side also validates configuration that changes a customer's menu
+later, without taking ownership of customer-time evaluation:
+
+| Catalog concern | What this service validates and publishes |
+| --- | --- |
+| Weekly availability | Valid schedule windows, ownership, version checks, and base versus outlet-specific configuration. |
+| Seasonal availability | Date-range validity, ownership, expected version, and the event needed to refresh a downstream snapshot. |
+| Modifiers | Complete group/option replacement with ownership checks and atomic option price deltas. |
+| Item lifecycle | DRAFT, ACTIVE, HIDDEN, and terminal ARCHIVED transitions. |
+| Outlet overrides | A shared item only; at least one explicit overridden field; an archived item cannot be overridden. |
+
+The Effective Menu Service evaluates current local time, seasonal dates, and
+customer visibility from the state it receives. Keeping that serving concern
+out of the write service is an intentional service boundary.
+
+## Trade-offs made explicit
+
+| Decision | Reasonable alternative | Trade-off accepted here |
+| --- | --- | --- |
+| Sparse overrides | Copy a full menu per outlet | More resolver logic, far less duplicated state and safer inheritance. |
+| Transactional outbox | Write to PostgreSQL, then publish directly to Kafka | Extra delivery infrastructure, but no committed mutation without durable publication intent. |
+| Optimistic version checks | Pessimistic database locks | Clients sometimes refresh and retry; editors do not hold locks while deciding. |
+| Full initialization event | Infer a new outlet from incremental events | Larger first event, but a coherent first read-model snapshot. |
+| Bounded bundle graph | Unlimited recursive composition | Less expressive nesting, predictable validation and traversal cost. |
+
+These are retrospective engineering trade-offs, not claims that there is only
+one valid design for a production catalog.
+
+## Evidence you can audit
+
+| Question | Evidence |
+| --- | --- |
+| Does a Catalog mutation roll back if its outbox row cannot be saved? | [CatalogSchemaIntegrationTest](src/test/java/com/vishesh/foodcatalog/catalog/persistence/CatalogSchemaIntegrationTest.java) and [OutletActivationRollbackIntegrationTest](src/test/java/com/vishesh/foodcatalog/catalog/application/OutletActivationRollbackIntegrationTest.java) |
+| Can an old item or outlet command overwrite newer state? | [MenuItemServiceTest](src/test/java/com/vishesh/foodcatalog/catalog/application/MenuItemServiceTest.java), [OutletServiceTest](src/test/java/com/vishesh/foodcatalog/catalog/application/OutletServiceTest.java), and [OutletActivationApiIntegrationTest](src/test/java/com/vishesh/foodcatalog/catalog/api/OutletActivationApiIntegrationTest.java) |
+| What happens after repeated Kafka publication failures? | [OutboxDeliveryServiceTest](src/test/java/com/vishesh/foodcatalog/catalog/event/delivery/OutboxDeliveryServiceTest.java) |
+| Can a dead-lettered event be replayed without losing history? | [OutboxEventReplayServiceTest](src/test/java/com/vishesh/foodcatalog/catalog/event/application/OutboxEventReplayServiceTest.java) |
+| Can an invalid bundle graph reach PostgreSQL? | [BundleGraphValidatorTest](src/test/java/com/vishesh/foodcatalog/catalog/application/BundleGraphValidatorTest.java) and [BundleCompositionServiceTest](src/test/java/com/vishesh/foodcatalog/catalog/application/BundleCompositionServiceTest.java) |
+| Are schema invariants exercised against PostgreSQL and Flyway? | [CatalogSchemaIntegrationTest](src/test/java/com/vishesh/foodcatalog/catalog/persistence/CatalogSchemaIntegrationTest.java) |
+
+Useful deeper notes remain in [docs/outbox-flow.md](docs/outbox-flow.md),
+[docs/domain-rules.md](docs/domain-rules.md), and
+[docs/effective-menu-flow.md](docs/effective-menu-flow.md).
+
+## Run and explore
+
+Requirements: Java 21, Maven, and Docker Desktop for the full local platform.
+
+~~~powershell
 cd global-food-catalog-platform
 mvn test
-```
+~~~
 
-For the complete local system, start the sibling integration repository:
+For the complete two-service environment, use the
+[Platform Integration repository](https://github.com/visheshupadhyay/deliveryhero-platform-integration):
 
-```powershell
+~~~powershell
 cd ..\deliveryhero-platform-integration
 docker compose up -d --build
-curl.exe -s http://localhost:8080/actuator/health/readiness
-curl.exe -s http://localhost:8081/actuator/health/readiness
-```
 
-The [Dockerfile](Dockerfile) builds this service. Flyway migrations live in [`src/main/resources/db/migration`](src/main/resources/db/migration), and Hibernate is configured to validate the schema rather than create it.
+# Shared-menu inheritance, sparse overrides, and asynchronous propagation.
+.\scripts\demo-happy-path.ps1 -Auto
 
-## Evidence worth reading
+# Kafka outage, durable outbox recovery, duplicate delivery, and stale-event handling.
+.\scripts\demo-failure-scenarios.ps1 -Auto
 
-| Question | Starting point |
-|---|---|
-| Does a change and outbox row roll back together? | [`OutletActivationRollbackIntegrationTest`](src/test/java/com/vishesh/foodcatalog/catalog/application/OutletActivationRollbackIntegrationTest.java) |
-| What happens after Kafka publication fails? | [`OutboxDeliveryServiceTest`](src/test/java/com/vishesh/foodcatalog/catalog/event/delivery/OutboxDeliveryServiceTest.java) |
-| Can a dead-lettered Catalog event be replayed? | [`OutboxEventReplayServiceTest`](src/test/java/com/vishesh/foodcatalog/catalog/event/application/OutboxEventReplayServiceTest.java) |
-| Does activation create one complete initialization event? | [`OutletActivationApiIntegrationTest`](src/test/java/com/vishesh/foodcatalog/catalog/api/OutletActivationApiIntegrationTest.java) |
-| Are schema assumptions exercised against PostgreSQL? | [`CatalogSchemaIntegrationTest`](src/test/java/com/vishesh/foodcatalog/catalog/persistence/CatalogSchemaIntegrationTest.java) |
+# Invalid bundle graphs and bounded nested-menu behavior.
+.\scripts\demo-composed-menu-non-happy-path.ps1 -Auto
+~~~
+
+The integration repository owns the full-system explanation and executable
+demonstrations. This README stays focused on the Catalog write-side decisions
+that make those demonstrations meaningful.

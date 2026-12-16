@@ -24,7 +24,6 @@ public class CreateSharedMenuItemRequest {
 	@Positive
 	private Long menuGroupId;
 
-	@NotNull
 	@Positive
 	private Long menuCategoryId;
 

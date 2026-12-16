@@ -82,6 +82,31 @@ public class MenuItemControllerMvcTest {
 	}
 
 	@Test
+	void createSharedMenuItem_allowsNoCategoryBecauseCategoriesAreOptionalMetadata() throws Exception {
+		String businessCode = "BH-NO-CATEGORY";
+		Long restaurantChainId = 101L;
+		Long menuGroupId = 201L;
+		MenuItem savedItem = persistedMenuItem(businessCode, "Classic Burger", BigDecimal.TEN, restaurantChainId,
+				menuGroupId, null, null);
+
+		when(service.createMenuItem(businessCode, "Classic Burger", BigDecimal.TEN, restaurantChainId, menuGroupId,
+				null, null)).thenReturn(savedItem);
+
+		mockMvc.perform(
+				post("/api/v1/restaurant-chains/101/menu-items").contentType(MediaType.APPLICATION_JSON).content("""
+						{
+						  "businessCode": "BH-NO-CATEGORY",
+						  "itemName": "Classic Burger",
+						  "itemPrice": 10,
+						  "menuGroupId": 201
+						}
+						""")).andExpect(status().isCreated()).andExpect(jsonPath("$.menuCategoryId").doesNotExist());
+
+		verify(service).createMenuItem(businessCode, "Classic Burger", BigDecimal.TEN, restaurantChainId, menuGroupId,
+				null, null);
+	}
+
+	@Test
 	void createOutletMenuItem_returns201WithPersistedItem() throws Exception {
 		String businessCode = "BH-GE-101";
 		String itemName = "Halloween Burger";
