@@ -16,6 +16,7 @@ import com.vishesh.foodcatalog.catalog.domain.MenuItemStatus;
 import com.vishesh.foodcatalog.catalog.event.application.MenuItemChangedEventFactory;
 import com.vishesh.foodcatalog.catalog.event.application.CatalogEventOutboxWriter;
 import com.vishesh.foodcatalog.catalog.event.domain.MenuItemChangedEvent;
+import com.vishesh.foodcatalog.catalog.effective.domain.EffectiveMenuItem;
 import com.vishesh.foodcatalog.catalog.repository.MenuGroupOutletRepository;
 import com.vishesh.foodcatalog.catalog.repository.MenuGroupRepository;
 import com.vishesh.foodcatalog.catalog.repository.MenuItemRepository;
@@ -33,6 +34,7 @@ public class MenuItemService {
 	private final MenuItemChangedEventFactory menuItemChangedEventFactory;
 	private final CatalogEventOutboxWriter outboxWriter;
 	private final BundleRefreshPublisher bundleRefreshPublisher;
+	private final OutletEffectiveMenuItemResolver outletEffectiveMenuItemResolver;
 
 	public MenuItemService(@Qualifier("menuItemPersistenceAdapter") MenuItemRepository menuItemRepository,
 			@Qualifier("restaurantChainPersistenceAdapter") RestaurantChainRepository restaurantChainRepository,
@@ -40,7 +42,8 @@ public class MenuItemService {
 			@Qualifier("menuGroupPersistenceAdapter") MenuGroupRepository menuGroupRepository,
 			MenuItemChangedEventFactory menuItemChangedEventFactory, CatalogEventOutboxWriter outboxWriter,
 			@Qualifier("menuGroupOutletPersistenceAdapter") MenuGroupOutletRepository menuGroupOutletRepository,
-			BundleRefreshPublisher bundleRefreshPublisher) {
+			BundleRefreshPublisher bundleRefreshPublisher,
+			OutletEffectiveMenuItemResolver outletEffectiveMenuItemResolver) {
 
 		this.menuItemRepository = menuItemRepository;
 		this.restaurantChainRepository = restaurantChainRepository;
@@ -50,6 +53,7 @@ public class MenuItemService {
 		this.outboxWriter = outboxWriter;
 		this.menuGroupOutletRepository = menuGroupOutletRepository;
 		this.bundleRefreshPublisher = bundleRefreshPublisher;
+		this.outletEffectiveMenuItemResolver = outletEffectiveMenuItemResolver;
 	}
 
 	public MenuItem findMenuItemById(Long id) {
@@ -183,25 +187,13 @@ public class MenuItemService {
 		boolean remainsDraft = savedItem.getStatus() == MenuItemStatus.DRAFT;
 		boolean statusChanged = request.getStatus() != null && previousStatus != savedItem.getStatus();
 
-		// A lifecycle transition must carry the stored visibility. In particular,
-		// HIDDEN -> ACTIVE needs to restore the item's real visibility downstream.
-		Boolean eventVisibility = statusChanged ? Boolean.valueOf(savedItem.isVisibility()) : request.getVisibility();
-
 		// One admin action may emit the changed child plus multiple parent
 		// bundles. A shared correlation ID keeps that fan-out traceable.
 		String correlationId = UUID.randomUUID().toString();
 		if (!remainsDraft) {
 			for (Long outletId : outletIds) {
-				MenuItemChangedEvent menuItemChangedEvent = activated
-						? menuItemChangedEventFactory.createMenuItemActivated(savedItem.getId(),
-								savedItem.getRestaurantChainId(), savedItem.getVersion(), savedItem.getItemPrice(),
-								savedItem.isAvailability(), savedItem.isVisibility(), outletId, correlationId,
-								savedItem.getStatus(), savedItem.getItemName())
-						: menuItemChangedEventFactory.create(savedItem.getId(), savedItem.getRestaurantChainId(),
-								savedItem.getVersion(), request.getPrice(), request.getAvailability(), eventVisibility,
-								outletId, correlationId, savedItem.getStatus(), null);
-
-				outboxWriter.save(menuItemChangedEvent);
+				outboxWriter
+						.save(createOutletEvent(savedItem, request, activated, statusChanged, outletId, correlationId));
 			}
 		}
 
@@ -212,6 +204,33 @@ public class MenuItemService {
 				correlationId);
 		return savedItem;
 
+	}
+
+	/**
+	 * A shared-item update is fanned out once per outlet. Each event carries the
+	 * value resolved for its own outlet, so a local sparse override is preserved
+	 * when the shared base value changes.
+	 */
+	private MenuItemChangedEvent createOutletEvent(MenuItem savedItem, MenuItemUpdateRequest request, boolean activated,
+			boolean statusChanged, Long outletId, String correlationId) {
+		EffectiveMenuItem resolvedItem = outletEffectiveMenuItemResolver.resolve(savedItem, outletId);
+
+		if (activated) {
+			return menuItemChangedEventFactory.createMenuItemActivated(savedItem.getId(),
+					savedItem.getRestaurantChainId(), savedItem.getVersion(), resolvedItem.getPrice(),
+					resolvedItem.isAvailable(), resolvedItem.isVisible(), outletId, correlationId,
+					savedItem.getStatus(), resolvedItem.getItemName());
+		}
+
+		return menuItemChangedEventFactory.create(savedItem.getId(), savedItem.getRestaurantChainId(),
+				savedItem.getVersion(), request.getPrice() == null ? null : resolvedItem.getPrice(),
+				request.getAvailability() == null ? null : resolvedItem.isAvailable(),
+				shouldPublishVisibility(request, statusChanged) ? resolvedItem.isVisible() : null, outletId,
+				correlationId, savedItem.getStatus(), null);
+	}
+
+	private boolean shouldPublishVisibility(MenuItemUpdateRequest request, boolean statusChanged) {
+		return statusChanged || request.getVisibility() != null;
 	}
 
 	/**

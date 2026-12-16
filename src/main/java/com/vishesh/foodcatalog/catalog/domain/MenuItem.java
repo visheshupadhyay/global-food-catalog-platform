@@ -254,8 +254,9 @@ public class MenuItem {
 	}
 
 	/**
-	 * Marks a schedule or seasonal-rule change as an aggregate change for
-	 * optimistic ordering.
+	 * Marks a customer-visible derived-rule change as an aggregate change.
+	 * Schedules, seasonal availability, and outlet overrides all need a newer item
+	 * version so downstream snapshots can order their events safely.
 	 */
 	public void markAvailabilityRulesChanged() {
 		this.updatedAt = Instant.now();

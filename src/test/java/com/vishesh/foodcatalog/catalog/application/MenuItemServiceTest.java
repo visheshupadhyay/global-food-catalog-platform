@@ -39,6 +39,7 @@ import com.vishesh.foodcatalog.catalog.domain.MenuItem;
 import com.vishesh.foodcatalog.catalog.domain.MenuItemKind;
 import com.vishesh.foodcatalog.catalog.domain.MenuItemStatus;
 import com.vishesh.foodcatalog.catalog.domain.RestaurantChain;
+import com.vishesh.foodcatalog.catalog.effective.domain.EffectiveMenuItem;
 import com.vishesh.foodcatalog.catalog.repository.MenuGroupRepository;
 import com.vishesh.foodcatalog.catalog.repository.MenuGroupOutletRepository;
 import com.vishesh.foodcatalog.catalog.repository.MenuItemRepository;
@@ -92,6 +93,9 @@ public class MenuItemServiceTest {
 	@Mock
 	private BundleRefreshPublisher bundleRefreshPublisher;
 
+	@Mock
+	private OutletEffectiveMenuItemResolver outletEffectiveMenuItemResolver;
+
 	MenuItemService service;
 
 	@BeforeEach
@@ -99,7 +103,7 @@ public class MenuItemServiceTest {
 		service = new MenuItemService(menuItemRepository, restaurantChainRepository, outletRepository,
 				menuGroupRepository, menuItemChangedEventFactory,
 				new CatalogEventOutboxWriter(new OutboxEventFactory(), outboxEventRepository, objectMapper),
-				menuGroupOutletRepository, bundleRefreshPublisher);
+				menuGroupOutletRepository, bundleRefreshPublisher, outletEffectiveMenuItemResolver);
 
 		lenient().when(menuGroupOutletRepository.findOutletIdsByMenuGroupId(anyLong())).thenReturn(List.of());
 
@@ -108,6 +112,14 @@ public class MenuItemServiceTest {
 
 		lenient().when(menuItemChangedEventFactory.create(anyLong(), anyLong(), anyLong(), any(), any(), any(), any(),
 				any(), any(MenuItemStatus.class), nullable(String.class))).thenReturn(event);
+
+		lenient().when(outletEffectiveMenuItemResolver.resolve(any(MenuItem.class), anyLong()))
+				.thenAnswer(invocation -> {
+					MenuItem item = invocation.getArgument(0);
+					Long outletId = invocation.getArgument(1);
+					return new EffectiveMenuItem(item.getId(), outletId, item.getItemName(), item.getItemPrice(),
+							item.isAvailability(), item.isVisibility());
+				});
 
 		lenient().when(objectMapper.writeValueAsString(any(MenuItemChangedEvent.class))).thenReturn("{\"itemId\":701}");
 	}
@@ -641,6 +653,61 @@ public class MenuItemServiceTest {
 		assertEquals(MenuItemStatus.ACTIVE, statusCaptor.getValue());
 		verify(bundleRefreshPublisher).publishAncestorBundleRefreshes(eq(701L), eq(101L), anyString());
 
+	}
+
+	@Test
+	void updateMenuItem_sharedPriceChange_usesEachOutletsResolvedPrice() {
+		MenuItem item = persistedItem(1L);
+		when(restaurantChainRepository.findById(RESTAURANT_CHAIN_ID))
+				.thenReturn(Optional.of(mock(RestaurantChain.class)));
+		when(menuItemRepository.findByIdAndRestaurantChainId(MENU_ITEM_ID, RESTAURANT_CHAIN_ID))
+				.thenReturn(Optional.of(item));
+		when(menuItemRepository.save(item)).thenReturn(item);
+		when(menuGroupOutletRepository.findOutletIdsByMenuGroupId(SHARED_MENU_GROUP_ID))
+				.thenReturn(List.of(501L, 502L));
+		when(outletEffectiveMenuItemResolver.resolve(item, 501L))
+				.thenReturn(new EffectiveMenuItem(MENU_ITEM_ID, 501L, "Burger", BigDecimal.valueOf(12), true, true));
+		when(outletEffectiveMenuItemResolver.resolve(item, 502L))
+				.thenReturn(new EffectiveMenuItem(MENU_ITEM_ID, 502L, "Burger", BigDecimal.valueOf(11), true, true));
+
+		service.updateMenuItem(MENU_ITEM_ID, RESTAURANT_CHAIN_ID,
+				new MenuItemUpdateRequest(1L, BigDecimal.valueOf(12), null, null));
+
+		ArgumentCaptor<Long> outletIds = ArgumentCaptor.forClass(Long.class);
+		ArgumentCaptor<BigDecimal> prices = ArgumentCaptor.forClass(BigDecimal.class);
+		verify(menuItemChangedEventFactory, times(2)).create(eq(MENU_ITEM_ID), eq(RESTAURANT_CHAIN_ID), eq(1L),
+				prices.capture(), isNull(), isNull(), outletIds.capture(), anyString(), eq(MenuItemStatus.ACTIVE),
+				isNull());
+		assertEquals(List.of(501L, 502L), outletIds.getAllValues());
+		assertEquals(List.of(BigDecimal.valueOf(12), BigDecimal.valueOf(11)), prices.getAllValues());
+	}
+
+	@Test
+	void updateMenuItem_sharedAvailabilityAndVisibilityChange_usesEachOutletsResolvedValues() {
+		MenuItem item = persistedItem(1L);
+		when(restaurantChainRepository.findById(RESTAURANT_CHAIN_ID))
+				.thenReturn(Optional.of(mock(RestaurantChain.class)));
+		when(menuItemRepository.findByIdAndRestaurantChainId(MENU_ITEM_ID, RESTAURANT_CHAIN_ID))
+				.thenReturn(Optional.of(item));
+		when(menuItemRepository.save(item)).thenReturn(item);
+		when(menuGroupOutletRepository.findOutletIdsByMenuGroupId(SHARED_MENU_GROUP_ID))
+				.thenReturn(List.of(501L, 502L));
+		when(outletEffectiveMenuItemResolver.resolve(item, 501L))
+				.thenReturn(new EffectiveMenuItem(MENU_ITEM_ID, 501L, "Burger", BigDecimal.TEN, false, true));
+		when(outletEffectiveMenuItemResolver.resolve(item, 502L))
+				.thenReturn(new EffectiveMenuItem(MENU_ITEM_ID, 502L, "Burger", BigDecimal.TEN, true, false));
+
+		service.updateMenuItem(MENU_ITEM_ID, RESTAURANT_CHAIN_ID, new MenuItemUpdateRequest(1L, null, false, true));
+
+		ArgumentCaptor<Long> outletIds = ArgumentCaptor.forClass(Long.class);
+		ArgumentCaptor<Boolean> availability = ArgumentCaptor.forClass(Boolean.class);
+		ArgumentCaptor<Boolean> visibility = ArgumentCaptor.forClass(Boolean.class);
+		verify(menuItemChangedEventFactory, times(2)).create(eq(MENU_ITEM_ID), eq(RESTAURANT_CHAIN_ID), eq(1L),
+				isNull(), availability.capture(), visibility.capture(), outletIds.capture(), anyString(),
+				eq(MenuItemStatus.ACTIVE), isNull());
+		assertEquals(List.of(501L, 502L), outletIds.getAllValues());
+		assertEquals(List.of(false, true), availability.getAllValues());
+		assertEquals(List.of(true, false), visibility.getAllValues());
 	}
 
 	private MenuItem persistedItem(Long version) {
