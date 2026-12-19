@@ -85,7 +85,7 @@ The resolver also prevents an outlet from making a base-hidden item visible.
 local exceptions. The cost is explicit resolution and careful validation rather
 than a trivial copied-menu query.
 
-**Proof.** [DefaultEffectiveMenuResolver](src/main/java/com/vishesh/foodcatalog/catalog/effective/application/DefaultEffectiveMenuResolver.java),
+Relevant implementation and tests: [DefaultEffectiveMenuResolver](src/main/java/com/vishesh/foodcatalog/catalog/effective/application/DefaultEffectiveMenuResolver.java),
 [OutletOverrideService](src/main/java/com/vishesh/foodcatalog/catalog/application/OutletOverrideService.java),
 [MenuItemService](src/main/java/com/vishesh/foodcatalog/catalog/application/MenuItemService.java),
 [DefaultEffectiveMenuResolverTest](src/test/java/com/vishesh/foodcatalog/catalog/effective/application/DefaultEffectiveMenuResolverTest.java),
@@ -111,7 +111,7 @@ make an intentional retry. There is no automatic field merge.
 while a person edits a menu. It shifts conflict resolution to the caller,
 which is appropriate when the service cannot safely infer business intent.
 
-**Proof.** [MenuItemService](src/main/java/com/vishesh/foodcatalog/catalog/application/MenuItemService.java),
+Relevant implementation and tests: [MenuItemService](src/main/java/com/vishesh/foodcatalog/catalog/application/MenuItemService.java),
 [MenuItemEntity](src/main/java/com/vishesh/foodcatalog/catalog/persistence/entity/MenuItemEntity.java),
 [MenuItemServiceTest](src/test/java/com/vishesh/foodcatalog/catalog/application/MenuItemServiceTest.java),
 and [OutletActivationApiIntegrationTest](src/test/java/com/vishesh/foodcatalog/catalog/api/OutletActivationApiIntegrationTest.java).
@@ -140,12 +140,12 @@ after their timeout.
 creates a fresh PENDING event with a new event ID and retains the original event
 ID as history. It does not rewrite the failed record.
 
-**Trade-off.** This gives durable delivery intent and at-least-once
+This gives durable delivery intent and at-least-once
 publication, not end-to-end exactly-once delivery. A crash after Kafka accepts
 a payload but before Catalog records PUBLISHED can produce a later duplicate.
 The downstream service is responsible for idempotent consumption.
 
-**Proof.** [OutboxDeliveryServiceTest](src/test/java/com/vishesh/foodcatalog/catalog/event/delivery/OutboxDeliveryServiceTest.java)
+Relevant implementation and tests: [OutboxDeliveryServiceTest](src/test/java/com/vishesh/foodcatalog/catalog/event/delivery/OutboxDeliveryServiceTest.java)
 covers publish success, retry backoff, recovery, and final DLQ transition.
 [CatalogSchemaIntegrationTest](src/test/java/com/vishesh/foodcatalog/catalog/persistence/CatalogSchemaIntegrationTest.java)
 covers rollback when outbox persistence fails. [OutboxEventReplayServiceTest](src/test/java/com/vishesh/foodcatalog/catalog/event/application/OutboxEventReplayServiceTest.java)
@@ -170,11 +170,11 @@ schedules, seasonal availability, modifiers, and bundle structure required by
 the downstream read model. A repeat activation of an already active outlet is
 safe: it returns the outlet without creating another initialization event.
 
-**Trade-off.** The first event is larger than an incremental update. In return,
+The first event is larger than an incremental update. In return,
 the read side starts with a coherent snapshot instead of inferring an unknown
 history from later changes.
 
-**Proof.** [OutletService](src/main/java/com/vishesh/foodcatalog/catalog/application/OutletService.java),
+Relevant implementation and tests: [OutletService](src/main/java/com/vishesh/foodcatalog/catalog/application/OutletService.java),
 [OutletServiceTest](src/test/java/com/vishesh/foodcatalog/catalog/application/OutletServiceTest.java),
 [OutletActivationApiIntegrationTest](src/test/java/com/vishesh/foodcatalog/catalog/api/OutletActivationApiIntegrationTest.java),
 and [OutletActivationRollbackIntegrationTest](src/test/java/com/vishesh/foodcatalog/catalog/application/OutletActivationRollbackIntegrationTest.java).
@@ -201,7 +201,7 @@ also receive newer events, so their downstream representation can be refreshed.
 The trade-off is deliberate: this MVP does not offer unlimited nesting or
 arbitrarily large combinations.
 
-**Proof.** [BundleCompositionServiceTest](src/test/java/com/vishesh/foodcatalog/catalog/application/BundleCompositionServiceTest.java),
+Relevant implementation and tests: [BundleCompositionServiceTest](src/test/java/com/vishesh/foodcatalog/catalog/application/BundleCompositionServiceTest.java),
 [BundleGraphValidatorTest](src/test/java/com/vishesh/foodcatalog/catalog/application/BundleGraphValidatorTest.java),
 [BundleSnapshotAssemblerTest](src/test/java/com/vishesh/foodcatalog/catalog/application/BundleSnapshotAssemblerTest.java),
 and [BundleCompositionOutboxIntegrationTest](src/test/java/com/vishesh/foodcatalog/catalog/application/BundleCompositionOutboxIntegrationTest.java).
@@ -221,7 +221,7 @@ version, price, availability, and visibility.
 complete oracle for resolved overrides, schedules, seasons, modifiers, and
 bundle correctness.
 
-**Proof.** [ReconciliationService](src/main/java/com/vishesh/foodcatalog/catalog/reconciliation/ReconciliationService.java),
+Relevant implementation and tests: [ReconciliationService](src/main/java/com/vishesh/foodcatalog/catalog/reconciliation/ReconciliationService.java),
 [ReconciliationEndpointMvcTest](src/test/java/com/vishesh/foodcatalog/catalog/reconciliation/ReconciliationEndpointMvcTest.java),
 and [ReconciliationServiceTest](src/test/java/com/vishesh/foodcatalog/catalog/ReconciliationServiceTest.java).
 
